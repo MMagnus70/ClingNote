@@ -117,8 +117,13 @@ textarea::placeholder { color: inherit; opacity: .65; }
 <script>
 "use strict";
 const KEY = "clingnote.v1";
-// Outputs of aws/template.yaml. They are public, not secret. Left empty, the app only saves in this browser.
-const AWS = { api: "", auth: "", client: "", app: "" };
+// Outputs of aws/template.yaml. They are public, not secret. With an empty api, the app only saves in this browser.
+const AWS = {
+  api: "https://l3i24jb2p0.execute-api.eu-north-1.amazonaws.com",
+  auth: "https://clingnote-0affffe47097.auth.eu-north-1.amazoncognito.com",
+  client: "6d0hfg7dsroeqdnfvvnskbs5h4",
+  app: "https://mmagnus70.github.io/ClingNote/",
+};
 const COLORS = ["#ffd95a", "#ff9f8a", "#9bdcb4", "#9fcdf5", "#f6f4ee"];
 const GRAVITY = 4000;      // px/s²
 const STEP = 1 / 120;      // s, fixed physics step

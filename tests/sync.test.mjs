@@ -40,7 +40,7 @@ before(async () => {
     for await (const chunk of req) body += chunk;
     const send = (status, value) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
     if (url.pathname === "/app/") {
-      const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/^const AWS = .*$/m,
+      const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/^const AWS = {[^}]*};/m,
         `const AWS = ${JSON.stringify({ api: origin, auth: origin, client: "client", app: origin + "/app/" })};`);
       res.writeHead(200, { "content-type": "text/html" });
       return res.end(html);
