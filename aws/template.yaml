@@ -1,0 +1,263 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: ClingNote sync - sign-in (Cognito), API (API Gateway + Lambda) and notes (DynamoDB).
+
+Parameters:
+  UserEmail:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "[^@\\s]+@[^@\\s]+"
+    Description: The one person who may sign in. A temporary password is sent here.
+  AppUrl:
+    Type: String
+    Default: https://mmagnus70.github.io/ClingNote/
+    Description: Where the app is published, exactly as in the address bar, with the final slash.
+  AppOrigin:
+    Type: String
+    Default: https://mmagnus70.github.io
+    Description: The same address without the path.
+
+Resources:
+  # ---------- notes ----------
+  Notes:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain # removing the stack must not remove the notes
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: user, AttributeType: S }
+        - { AttributeName: id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: user, KeyType: HASH }
+        - { AttributeName: id, KeyType: RANGE }
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: false # still encrypted at rest, with the key DynamoDB owns (no KMS charge)
+
+  # ---------- sign-in ----------
+  Users:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain # notes are stored under the user's id in this pool
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolTier: LITE
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true # nobody can sign up on their own
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - { Name: verified_email, Priority: 1 }
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: false
+          RequireUppercase: false
+          RequireNumbers: false
+          RequireSymbols: false
+          TemporaryPasswordValidityDays: 7
+  User:
+    Type: AWS::Cognito::UserPoolUser
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolId: !Ref Users
+      Username: !Ref UserEmail
+      DesiredDeliveryMediums: [EMAIL]
+      UserAttributes:
+        - { Name: email, Value: !Ref UserEmail }
+        - { Name: email_verified, Value: "true" }
+  SignInDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref Users
+      # The last part of the stack's id makes the address unique.
+      Domain: !Join ["-", [clingnote, !Select [4, !Split ["-", !Select [2, !Split ["/", !Ref AWS::StackId]]]]]]
+  Client:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref Users
+      GenerateSecret: false # the app is public code, so it uses PKCE instead
+      SupportedIdentityProviders: [COGNITO]
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid]
+      CallbackURLs: [!Ref AppUrl]
+      LogoutURLs: [!Ref AppUrl]
+      ExplicitAuthFlows: [ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 90
+      TokenValidityUnits: { AccessToken: minutes, IdToken: minutes, RefreshToken: days }
+
+  # ---------- API ----------
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: notes
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:Query, dynamodb:PutItem]
+                Resource: !GetAtt Notes.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt Logs.Arn
+  Logs:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      RetentionInDays: 30
+  Function:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 10
+      Role: !GetAtt Role.Arn
+      LoggingConfig: { LogGroup: !Ref Logs }
+      Environment:
+        Variables: { TABLE: !Ref Notes }
+      Code:
+        ZipFile: |
+          const { DynamoDBClient } = require("@aws-sdk/client-dynamodb");
+          const { DynamoDBDocumentClient, QueryCommand, PutCommand } = require("@aws-sdk/lib-dynamodb");
+          const db = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+          const TableName = process.env.TABLE;
+
+          const reply = (statusCode, body) => ({
+            statusCode,
+            headers: { "content-type": "application/json", "cache-control": "no-store" },
+            body: JSON.stringify(body),
+          });
+          const shortText = (v, max) => typeof v === "string" && v.length > 0 && v.length <= max;
+          const strip = ({ user, ...note }) => note;
+
+          exports.handler = async event => {
+            const user = event.requestContext.authorizer.jwt.claims.sub;
+
+            // GET /notes?after=<id>: one page of notes, deleted ones included as markers.
+            if (event.routeKey === "GET /notes") {
+              const after = event.queryStringParameters?.after;
+              const page = await db.send(new QueryCommand({
+                TableName, ConsistentRead: true,
+                KeyConditionExpression: "#u = :u",
+                ExpressionAttributeNames: { "#u": "user" },
+                ExpressionAttributeValues: { ":u": user },
+                ExclusiveStartKey: after ? { user, id: after } : undefined,
+              }));
+              return reply(200, { notes: page.Items.map(strip), next: page.LastEvaluatedKey?.id ?? null });
+            }
+
+            // PUT /notes/{id}: store a note, but only on top of the revision the app last saw.
+            const id = event.pathParameters.id;
+            let input;
+            try {
+              const raw = event.isBase64Encoded ? Buffer.from(event.body, "base64").toString() : event.body;
+              input = JSON.parse(raw);
+            } catch { /* reported below */ }
+            const n = input?.note;
+            if (!shortText(id, 100) || !n || !shortText(n.rev, 100) || (input.base !== null && !shortText(input.base, 100)))
+              return reply(400, { error: "bad request" });
+            let item;
+            if (n.deleted === true) {
+              item = { user, id, rev: n.rev, deleted: true };
+            } else {
+              if (typeof n.text !== "string" || !shortText(n.color, 20) || !Number.isFinite(n.x) || !Number.isFinite(n.y)
+                || (n.parent !== null && !shortText(n.parent, 100))) return reply(400, { error: "bad note" });
+              if (Buffer.byteLength(n.text) > 350000) return reply(413, { error: "note too long" });
+              item = { user, id, rev: n.rev, text: n.text, color: n.color, x: n.x, y: n.y, parent: n.parent };
+            }
+            try {
+              await db.send(new PutCommand({
+                TableName, Item: item,
+                ...(input.base === null
+                  ? { ConditionExpression: "attribute_not_exists(id)" }
+                  : { ConditionExpression: "rev = :base", ExpressionAttributeValues: { ":base": input.base } }),
+              }));
+            } catch (e) {
+              if (e.name !== "ConditionalCheckFailedException") throw e;
+              return reply(409, { error: "changed elsewhere" });
+            }
+            return reply(200, { rev: n.rev });
+          };
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Ref AWS::StackName
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: [!Ref AppOrigin]
+        AllowMethods: [GET, PUT]
+        AllowHeaders: [authorization, content-type]
+        MaxAge: 86400
+  Authorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref Api
+      Name: signed-in
+      AuthorizerType: JWT
+      IdentitySource: [$request.header.Authorization]
+      JwtConfiguration:
+        Audience: [!Ref Client]
+        Issuer: !GetAtt Users.ProviderURL
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Function.Arn
+      PayloadFormatVersion: "2.0"
+  GetNotes:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: GET /notes
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Authorizer
+      AuthorizationScopes: [openid]
+      Target: !Sub integrations/${Integration}
+  PutNote:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: PUT /notes/{id}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Authorizer
+      AuthorizationScopes: [openid]
+      Target: !Sub integrations/${Integration}
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref Api
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings: { ThrottlingRateLimit: 20, ThrottlingBurstLimit: 40 } # a ceiling on cost
+  MayInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Function
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*
+
+# These go into AWS in index.html. None of them is secret.
+Outputs:
+  api: { Value: !GetAtt Api.ApiEndpoint }
+  auth: { Value: !Sub "https://${SignInDomain}.auth.${AWS::Region}.amazoncognito.com" }
+  client: { Value: !Ref Client }
+  app: { Value: !Ref AppUrl }
