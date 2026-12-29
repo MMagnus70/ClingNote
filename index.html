@@ -55,6 +55,12 @@ button { font: inherit; cursor: pointer; }
 #toast { left: 20px; max-width: calc(100vw - 170px); padding: 8px 14px; display: flex; gap: 14px; align-items: center; }
 #toast button { background: none; border: 0; color: inherit; font-weight: 700; text-decoration: underline; min-height: 28px; }
 
+#account {
+  position: fixed; right: 20px; bottom: calc(max(20px, env(safe-area-inset-bottom)) + 52px); z-index: 100000;
+  display: flex; gap: 10px; align-items: center; font-size: .875rem;
+}
+#account button { background: none; border: 0; padding: 0; color: inherit; font-weight: 600; text-decoration: underline; min-height: 28px; }
+
 /* The element's top centre is the point it swings from. */
 .note {
   position: absolute; left: -105px; top: 0; width: 210px;
@@ -105,11 +111,14 @@ textarea::placeholder { color: inherit; opacity: .65; }
   <div id="empty"><strong>Nothing hanging here yet</strong><p>Double-click anywhere to hang a note. Drop a note on the bottom edge of another and it clings there.</p></div>
 </main>
 <button id="add" type="button">New note</button>
+<div id="account" hidden><span></span><button type="button"></button></div>
 <div id="toast" role="status" hidden><span></span><button type="button">Undo</button></div>
 
 <script>
 "use strict";
 const KEY = "clingnote.v1";
+// Outputs of aws/template.yaml. They are public, not secret. Left empty, the app only saves in this browser.
+const AWS = { api: "", auth: "", client: "", app: "" };
 const COLORS = ["#ffd95a", "#ff9f8a", "#9bdcb4", "#9fcdf5", "#f6f4ee"];
 const GRAVITY = 4000;      // px/s²
 const STEP = 1 / 120;      // s, fixed physics step
@@ -134,31 +143,91 @@ let topZ = 1;
 
 /* ---------- storage ---------- */
 
+// The stored notes are shared with other tabs and with sync, so a tab never writes its whole
+// picture over them. It remembers what it last saw and writes only what it changed since.
+const FIELDS = ["text", "color", "x", "y", "parent"];
+const fieldsOf = n => Object.fromEntries(FIELDS.map(f => [f, n[f]]));
+let known = new Map(); // id -> fields, as this tab last read or wrote them
+
+/** The stored notes by id, or null if there are none to read. */
+function readStore() {
+  let data;
+  try { data = JSON.parse(localStorage.getItem(KEY)); } catch { /* unreadable */ }
+  if (!Array.isArray(data)) return null;
+  const store = new Map();
+  for (const d of data) {
+    if (!d || typeof d.id !== "string" || !Number.isFinite(d.x) || !Number.isFinite(d.y)) continue;
+    store.set(d.id, {
+      text: String(d.text ?? ""), color: COLORS.includes(d.color) ? d.color : COLORS[0],
+      x: d.x, y: d.y, parent: typeof d.parent === "string" ? d.parent : null,
+    });
+  }
+  return store;
+}
+
+const writeStore = store =>
+  localStorage.setItem(KEY, JSON.stringify([...store].map(([id, fields]) => ({ id, ...fields }))));
+
 function save() {
-  const data = [...notes.values()].map(({ id, text, color, x, y, parent }) => ({ id, text, color, x, y, parent }));
   try {
-    localStorage.setItem(KEY, JSON.stringify(data));
+    let store = readStore();
+    if (!store) { store = new Map(); known.clear(); } // storage was cleared: write everything again
+    for (const note of notes.values()) {
+      const before = known.get(note.id), now = fieldsOf(note);
+      if (!before) { store.set(note.id, now); continue; }
+      const changed = FIELDS.filter(f => now[f] !== before[f]);
+      const stored = store.get(note.id);
+      if (stored) for (const f of changed) stored[f] = now[f];
+      else if (changed.includes("text")) store.set(note.id, now); // deleted elsewhere, but still being written
+    }
+    for (const id of known.keys()) if (!notes.has(id)) store.delete(id);
+    writeStore(store);
+    known = new Map([...notes.values()].map(n => [n.id, fieldsOf(n)]));
   } catch {
     showToast("Your browser is not letting ClingNote save. Notes will be lost when you close this page.");
   }
+  syncSoon();
 }
 
-function load() {
-  let data = [];
-  try { data = JSON.parse(localStorage.getItem(KEY)) || []; } catch { /* start empty */ }
-  if (!Array.isArray(data)) data = [];
-  for (const note of notes.values()) note.el.remove();
-  notes = new Map();
-  for (const d of data) {
-    if (!d || typeof d.id !== "string" || !Number.isFinite(d.x) || !Number.isFinite(d.y)) continue;
-    mount({
-      id: d.id, text: String(d.text ?? ""), x: d.x, y: d.y, parent: d.parent ?? null,
-      color: COLORS.includes(d.color) ? d.color : COLORS[0],
-    });
+/** Bring the wall up to date with changes that another tab or sync has stored. */
+function follow() {
+  const store = readStore();
+  if (!store) return;
+  for (const [id, stored] of store) {
+    const note = notes.get(id), before = known.get(id);
+    if (!note && !before) {
+      mount({ id, ...stored });
+      known.set(id, stored);
+    } else if (note && before) {
+      const held = drag?.active && drag.note === note;
+      for (const f of FIELDS) {
+        if (stored[f] === before[f] || (held && f !== "text" && f !== "color")) continue;
+        note[f] = before[f] = stored[f];
+        if (f === "color") note.el.style.setProperty("--paper", note.color);
+        if (f === "text") {
+          const { selectionStart, selectionEnd } = note.area;
+          note.area.value = note.text;
+          if (note.editing) note.area.setSelectionRange(selectionStart, selectionEnd);
+          measure(note);
+        }
+      }
+    }
   }
-  // Drop links to missing notes, and break any loop.
-  for (const note of notes.values()) {
-    if (!notes.has(note.parent) || isAbove(note, notes.get(note.parent))) note.parent = null;
+  for (const id of [...known.keys()]) {
+    if (store.has(id)) continue;
+    const note = notes.get(id);
+    if (note && (note.editing || drag?.note === note)) continue; // goes when it is let go of
+    known.delete(id);
+    if (note) { notes.delete(id); note.el.remove(); }
+  }
+  // Drop links to missing notes, break any loop, and let only one note hang from each.
+  // Going by id makes every tab and device reach the same answer.
+  const taken = new Set();
+  for (const note of [...notes.values()].sort((a, b) => (a.id < b.id ? -1 : 1))) {
+    if (!note.parent) continue;
+    const parent = notes.get(note.parent);
+    if (!parent || taken.has(parent) || isAbove(note, parent)) note.parent = null;
+    else taken.add(parent);
   }
   refresh();
 }
@@ -279,7 +348,7 @@ function mount(data) {
   note.previous = { ...note.bob };
 
   note.area.addEventListener("focus", () => { note.editing = true; el.classList.add("editing"); wake(); });
-  note.area.addEventListener("blur", () => { note.editing = false; el.classList.remove("editing"); wake(); });
+  note.area.addEventListener("blur", () => { note.editing = false; el.classList.remove("editing"); wake(); setTimeout(follow); });
   note.area.addEventListener("input", () => { note.text = note.area.value; measure(note); save(); wake(); });
   el.addEventListener("focusin", () => raise(note));
   el.addEventListener("keydown", e => {
@@ -342,9 +411,10 @@ function detach(note) {
   note.parent = null;
 }
 
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
 function create(x, y) {
-  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-  const note = mount({ id, text: "", color: COLORS[notes.size % COLORS.length], x, y, parent: null });
+  const note = mount({ id: newId(), text: "", color: COLORS[notes.size % COLORS.length], x, y, parent: null });
   Object.assign(note, pivotOf(note));
   note.pivot = { x: note.x, y: note.y };
   setAngle(note, 0.5);
@@ -443,6 +513,7 @@ function endDrag(e) {
     if (target) note.parent = target.id;
     refresh(); save();
   }
+  setTimeout(follow); // changes to this note were held back during the drag
   if (note.editing || e.type !== "pointerup") return;
   if (wasSelected && !active) edit(note); // second click on the same note
   else note.el.focus({ preventScroll: true });
@@ -463,12 +534,239 @@ document.getElementById("add").addEventListener("click", () => {
 });
 
 addEventListener("resize", () => { notes.forEach(measure); wake(); });
-// Another tab changed the notes: follow along unless we are in the middle of something.
-addEventListener("storage", e => {
-  if (e.key === KEY && !drag && ![...notes.values()].some(n => n.editing)) load();
+// Another tab changed the notes.
+addEventListener("storage", e => { if (e.key === KEY) follow(); });
+
+/* ---------- sync with AWS ---------- */
+
+// The notes in local storage are always the ones in use; sync evens them out with the server.
+// SYNC_KEY holds each note as the server last had it. Comparing with that shows what changed
+// here (including deletions) and what changed there, so both can be kept.
+const SYNC_KEY = "clingnote.sync";     // { user, base: { id: note }, pending: { id: note } }
+const SIGNIN_KEY = "clingnote.signin"; // { user, access, expires, refresh }
+const SYNC_DELAY = 1500, SYNC_EVERY = 60000; // ms
+const canSync = AWS.api !== "" && (location.origin + location.pathname).startsWith(AWS.app);
+
+const account = document.getElementById("account");
+const [accountText, accountButton] = account.children;
+const readJSON = key => { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } };
+const writeJSON = (key, value) => localStorage.setItem(key, JSON.stringify(value));
+const same = (a, b) => FIELDS.every(f => a[f] === b[f]);
+
+let syncTimer, syncing = false, syncAgain = false;
+
+function syncSoon(delay = SYNC_DELAY) {
+  if (!canSync) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(sync, delay);
+}
+
+function showAccount(text) {
+  const signedIn = !!readJSON(SIGNIN_KEY);
+  account.hidden = !canSync;
+  accountText.textContent = signedIn ? text : "";
+  accountButton.textContent = signedIn ? "Sign out" : "Sign in to sync";
+}
+
+async function sync() {
+  if (!canSync || !readJSON(SIGNIN_KEY)) return;
+  if (syncing) { syncAgain = true; return; }
+  syncing = true;
+  syncAgain = false;
+  clearTimeout(syncTimer);
+  try {
+    const run = async () => {
+      for (let round = 0; round < 4; round++) {
+        await pull();
+        const result = await push();
+        if (result !== "again") return result;
+      }
+      syncAgain = true;
+    };
+    // One tab at a time.
+    const problem = await (navigator.locks ? navigator.locks.request(SYNC_KEY, run) : run());
+    showAccount(problem || "Synced");
+  } catch (e) {
+    showAccount(e.signedOut ? "" : navigator.onLine ? "Could not sync. Trying again soon" : "Offline. Will sync later");
+  }
+  syncing = false;
+  if (syncAgain || !document.hidden) syncSoon(syncAgain ? SYNC_DELAY : SYNC_EVERY); // coming back syncs too
+}
+
+function readSync() {
+  const user = readJSON(SIGNIN_KEY)?.user, state = readJSON(SYNC_KEY);
+  // Without readable notes, or for someone else, a remembered state would look like deletions.
+  return state && state.user === user && readStore() ? state : { user, base: {}, pending: {} };
+}
+
+async function pull() {
+  const remote = new Map();
+  let after = null;
+  do {
+    const response = await call("GET", "/notes" + (after ? "?after=" + encodeURIComponent(after) : ""));
+    if (!response.ok) throw new Error("GET " + response.status);
+    const page = await response.json();
+    for (const { id, ...note } of page.notes) remote.set(id, note);
+    after = page.next;
+  } while (after);
+
+  // From here to the end nothing waits, so no edit can slip in between.
+  const state = readSync(), store = readStore() ?? new Map();
+  merge(store, state, remote);
+  writeStore(store); // before the state: a note missing here but not there would look deleted
+  writeJSON(SYNC_KEY, state);
+  follow();
+}
+
+function merge(store, state, remote) {
+  for (const id of Object.keys(state.base)) if (!remote.has(id)) delete state.base[id]; // unknown there: send it again
+  for (const [id, theirs] of remote) {
+    // If the answer to our last write got lost, that write is what we last agreed on.
+    const pending = state.pending[id];
+    const base = pending?.rev === theirs.rev ? pending : state.base[id];
+    const ours = store.get(id);
+    state.base[id] = theirs;
+    if (base?.rev === theirs.rev) continue; // nothing new there
+    const old = base && !base.deleted ? base : null;
+
+    if (theirs.deleted) {
+      if (ours && old && ours.text === old.text) store.delete(id);
+    } else if (!ours) {
+      if (!old || theirs.text !== old.text) store.set(id, fieldsOf(theirs)); // else it stays deleted
+    } else {
+      if (ours.text !== theirs.text) {
+        const changedHere = !old || ours.text !== old.text, changedThere = !old || theirs.text !== old.text;
+        if (!changedHere || !ours.text.trim()) ours.text = theirs.text;
+        else if (changedThere && theirs.text.trim()) { // written in both places: keep both
+          store.set(newId(), { ...fieldsOf(theirs), x: ours.x + 40, y: ours.y + 40, parent: null });
+        }
+      }
+      if (!old || ours.color === old.color) ours.color = theirs.color;
+      if (!old || (ours.x === old.x && ours.y === old.y && ours.parent === old.parent)) {
+        ours.x = theirs.x; ours.y = theirs.y; ours.parent = theirs.parent;
+      }
+    }
+  }
+}
+
+/** Send what differs from the server. Returns "again" if it had changed there meanwhile, or a problem to show. */
+async function push() {
+  let result;
+  for (const id of new Set([...(readStore() ?? new Map()).keys(), ...Object.keys(readSync().base)])) {
+    const state = readSync(), store = readStore();
+    if (!store) return "again";
+    const ours = store.get(id), base = state.base[id];
+    if (ours ? base && !base.deleted && same(ours, base) : !base || base.deleted) continue;
+    const note = { rev: crypto.randomUUID(), ...(ours ?? { deleted: true }) };
+    state.pending[id] = note;
+    writeJSON(SYNC_KEY, state);
+    const response = await call("PUT", "/notes/" + encodeURIComponent(id), { base: base?.rev ?? null, note });
+    if (response.status === 409) result = "again";
+    else if (response.status === 413) result ??= "A note is too long to sync";
+    else if (!response.ok) throw new Error("PUT " + response.status);
+    else {
+      const after = readSync();
+      after.base[id] = note;
+      delete after.pending[id];
+      writeJSON(SYNC_KEY, after);
+    }
+  }
+  return result;
+}
+
+async function call(method, path, body) {
+  const request = async () => fetch(AWS.api + path, {
+    method, body: body && JSON.stringify(body), signal: AbortSignal.timeout(15000),
+    headers: { authorization: "Bearer " + await accessToken(), ...(body && { "content-type": "application/json" }) },
+  });
+  let response = await request();
+  if (response.status === 401) {
+    const signin = readJSON(SIGNIN_KEY);
+    if (signin) writeJSON(SIGNIN_KEY, { ...signin, expires: 0 });
+    response = await request();
+  }
+  return response;
+}
+
+/* ---------- signing in: Cognito's own page, authorization code with PKCE ---------- */
+
+const signedOut = () => Object.assign(new Error("signed out"), { signedOut: true });
+const base64url = bytes => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+const randomText = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
+
+const tokenRequest = (path, fields) => fetch(AWS.auth + path, {
+  method: "POST", signal: AbortSignal.timeout(15000),
+  body: new URLSearchParams({ client_id: AWS.client, ...fields }),
 });
 
-load();
+function keepSignin(tokens, refresh) {
+  const claims = JSON.parse(atob(tokens.access_token.split(".")[1].replaceAll("-", "+").replaceAll("_", "/")));
+  writeJSON(SIGNIN_KEY, {
+    user: claims.sub, access: tokens.access_token, refresh: tokens.refresh_token ?? refresh,
+    expires: Date.now() + (tokens.expires_in - 60) * 1000,
+  });
+}
+
+async function accessToken() {
+  const signin = readJSON(SIGNIN_KEY);
+  if (!signin) throw signedOut();
+  if (Date.now() < signin.expires) return signin.access;
+  const response = await tokenRequest("/oauth2/token", { grant_type: "refresh_token", refresh_token: signin.refresh });
+  if (!readJSON(SIGNIN_KEY)) throw signedOut();
+  if (response.status === 400) { localStorage.removeItem(SIGNIN_KEY); throw signedOut(); }
+  if (!response.ok) throw new Error("token " + response.status);
+  keepSignin(await response.json(), signin.refresh);
+  return readJSON(SIGNIN_KEY).access;
+}
+
+async function signIn() {
+  const verifier = randomText(), state = randomText();
+  sessionStorage.setItem(SIGNIN_KEY, JSON.stringify({ verifier, state }));
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  location.assign(AWS.auth + "/oauth2/authorize?" + new URLSearchParams({
+    response_type: "code", client_id: AWS.client, redirect_uri: AWS.app, scope: "openid", state,
+    code_challenge_method: "S256", code_challenge: base64url(new Uint8Array(hash)),
+  }));
+}
+
+/** Back from the sign-in page with a code in the address. */
+async function finishSignIn() {
+  const query = new URLSearchParams(location.search);
+  if (!query.has("state")) return;
+  history.replaceState(null, "", location.pathname);
+  let started = null;
+  try { started = JSON.parse(sessionStorage.getItem(SIGNIN_KEY)); } catch { /* not ours */ }
+  sessionStorage.removeItem(SIGNIN_KEY);
+  try {
+    if (!query.has("code") || started?.state !== query.get("state")) throw new Error("not a sign-in we started");
+    const response = await tokenRequest("/oauth2/token", {
+      grant_type: "authorization_code", code: query.get("code"), redirect_uri: AWS.app, code_verifier: started.verifier,
+    });
+    if (!response.ok) throw new Error("token " + response.status);
+    keepSignin(await response.json());
+  } catch {
+    showToast("Signing in did not work. Try again.");
+  }
+}
+
+async function signOut() {
+  const refresh = readJSON(SIGNIN_KEY)?.refresh;
+  localStorage.removeItem(SIGNIN_KEY); // the notes stay in this browser
+  try { await tokenRequest("/oauth2/revoke", { token: refresh }); } catch { /* it expires by itself */ }
+  location.assign(AWS.auth + "/logout?" + new URLSearchParams({ client_id: AWS.client, logout_uri: AWS.app }));
+}
+
+if (canSync) {
+  accountButton.addEventListener("click", () => (readJSON(SIGNIN_KEY) ? signOut() : signIn()));
+  addEventListener("online", sync);
+  document.addEventListener("visibilitychange", sync); // send when leaving, fetch when coming back
+  addEventListener("storage", e => {
+    if (e.key === SIGNIN_KEY && !e.oldValue !== !e.newValue) { showAccount(""); sync(); }
+  });
+  finishSignIn().then(() => { showAccount("Syncing…"); sync(); });
+}
+
+follow();
 </script>
 </body>
 </html>
