@@ -91,12 +91,13 @@ textarea {
   display: block; width: 100%; min-height: 112px; max-height: 45vh;
   padding: 2px 16px 18px; border: 0; resize: none; background: none;
   color: inherit; font: inherit; outline: none;
-  pointer-events: none; /* a click on the note starts editing, a drag moves it */
+  pointer-events: none; /* clicks and drags go to the note until it is being edited */
 }
 textarea:focus-visible { outline: none; } /* the whole note is outlined instead */
 textarea::placeholder { color: inherit; opacity: .65; }
 .note.editing textarea { pointer-events: auto; cursor: text; touch-action: pan-y; user-select: text; -webkit-user-select: text; }
-.note.editing .paper { box-shadow: 0 0 0 3px var(--wall-ink), 0 5px 12px rgb(10 25 30 / .24); }
+.note:focus { outline: none; }
+.note:focus-within .paper { box-shadow: 0 0 0 3px var(--wall-ink), 0 5px 12px rgb(10 25 30 / .24); }
 </style>
 </head>
 <body>
@@ -116,6 +117,7 @@ const DRAG = 0.985;        // velocity kept per step
 const MAX_ANGLE = 1.35;    // rad
 const CLING_DISTANCE = 48; // px
 const DRAG_THRESHOLD = 5;  // px
+const KEY_STEP = 12;       // px per arrow key press
 
 const wall = document.getElementById("wall");
 const empty = document.getElementById("empty");
@@ -127,6 +129,7 @@ const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 // Everything else on a note is runtime state.
 let notes = new Map();
 let drag = null;
+let pressedWall = false; // pointer capture makes clicks on notes look like clicks on the wall
 let topZ = 1;
 
 /* ---------- storage ---------- */
@@ -259,11 +262,12 @@ function mount(data) {
   el.className = "note";
   el.dataset.id = data.id;
   el.setAttribute("role", "group");
-  el.setAttribute("aria-label", "Note");
+  el.setAttribute("aria-label", "Note. Arrow keys to move, Enter to write.");
+  el.tabIndex = 0; // a focused note is the selected one
   el.innerHTML = `<div class="paper"><div class="tools">
     <button type="button" data-do="color" aria-label="Change color" title="Change color"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11" /><path d="M8 3a5 5 0 0 1 0 10z" fill="currentColor" stroke="none"/></svg></button>
     <button type="button" data-do="remove" aria-label="Delete note" title="Delete note"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
-    </div><textarea aria-label="Note text. Escape to finish, Alt and arrow keys to move." placeholder="Write something" spellcheck="false"></textarea></div>`;
+    </div><textarea aria-label="Note text. Escape to finish." placeholder="Write something" spellcheck="false"></textarea></div>`;
   const note = { ...data, el, area: el.querySelector("textarea"), editing: false, angle: 0, height: 170, rod: 120 };
   note.area.value = note.text;
   el.style.setProperty("--paper", note.color);
@@ -274,18 +278,23 @@ function mount(data) {
   setAngle(note, 0);
   note.previous = { ...note.bob };
 
-  note.area.addEventListener("focus", () => { note.editing = true; el.classList.add("editing"); raise(note); wake(); });
+  note.area.addEventListener("focus", () => { note.editing = true; el.classList.add("editing"); wake(); });
   note.area.addEventListener("blur", () => { note.editing = false; el.classList.remove("editing"); wake(); });
   note.area.addEventListener("input", () => { note.text = note.area.value; measure(note); save(); wake(); });
-  note.area.addEventListener("keydown", e => {
-    if (e.key === "Escape") note.area.blur();
-    const step = { ArrowLeft: [-24, 0], ArrowRight: [24, 0], ArrowUp: [0, -24], ArrowDown: [0, 24] }[e.key];
-    if (e.altKey && step) {
+  el.addEventListener("focusin", () => raise(note));
+  el.addEventListener("keydown", e => {
+    const writing = e.target === note.area;
+    const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    if (step && !e.ctrlKey && !e.metaKey && e.altKey === writing) { // while writing, plain arrows move the caret
       e.preventDefault();
-      detach(note);
-      note.x += step[0]; note.y += step[1];
-      Object.assign(note, pivotOf(note));
-      refresh(); save();
+      if (!drag) moveBy(note, step[0] * KEY_STEP, step[1] * KEY_STEP);
+    } else if (e.key === "Escape") {
+      if (writing) el.focus({ preventScroll: true }); else document.activeElement.blur();
+    } else if (e.target === el && e.key === "Enter") {
+      e.preventDefault();
+      edit(note);
+    } else if (e.target === el && e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      edit(note); // just start typing: the character lands in the text
     }
   });
   el.querySelector('[data-do="color"]').addEventListener("click", () => {
@@ -295,6 +304,19 @@ function mount(data) {
   });
   el.querySelector('[data-do="remove"]').addEventListener("click", () => remove(note));
   return note;
+}
+
+function edit(note) {
+  note.area.focus({ preventScroll: true });
+  note.area.setSelectionRange(note.text.length, note.text.length);
+}
+
+function moveBy(note, dx, dy) {
+  detach(note);
+  Object.assign(note, pivotOf(note)); // start from where it is shown
+  note.x += dx; note.y += dy;
+  Object.assign(note, pivotOf(note));
+  refresh(); save();
 }
 
 function measure(note) {
@@ -386,7 +408,7 @@ wall.addEventListener("pointerdown", e => {
   const note = notes.get(el.dataset.id);
   if (note.editing && e.target === note.area) return; // selecting text
   e.preventDefault(); // keep focus where it is until we know: click or drag
-  drag = { note, id: e.pointerId, startX: e.clientX, startY: e.clientY, active: false };
+  drag = { note, id: e.pointerId, startX: e.clientX, startY: e.clientY, active: false, wasSelected: document.activeElement === el };
   wall.setPointerCapture(e.pointerId);
 });
 
@@ -412,7 +434,7 @@ wall.addEventListener("pointermove", e => {
 
 function endDrag(e) {
   if (!drag || e.pointerId !== drag.id) return;
-  const { note, active } = drag;
+  const { note, active, wasSelected } = drag;
   drag = null;
   markTarget(null);
   note.el.classList.remove("dragging");
@@ -420,18 +442,20 @@ function endDrag(e) {
     const target = clingTarget(note);
     if (target) note.parent = target.id;
     refresh(); save();
-  } else if (e.type === "pointerup") {
-    note.area.focus({ preventScroll: true });
   }
+  if (note.editing || e.type !== "pointerup") return;
+  if (wasSelected && !active) edit(note); // second click on the same note
+  else note.el.focus({ preventScroll: true });
 }
 wall.addEventListener("pointerup", endDrag);
 wall.addEventListener("pointercancel", endDrag);
 
 wall.addEventListener("pointerdown", e => {
-  if (e.target === wall) document.activeElement?.blur();
+  pressedWall = e.target === wall;
+  if (pressedWall) document.activeElement?.blur();
 });
 wall.addEventListener("dblclick", e => {
-  if (e.target === wall) create(e.clientX, e.clientY);
+  if (pressedWall) create(e.clientX, e.clientY);
 });
 document.getElementById("add").addEventListener("click", () => {
   const n = notes.size % 6;
