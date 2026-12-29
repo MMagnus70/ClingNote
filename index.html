@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClingNote</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --wall: #bccbd0;
+  --wall-ink: #21353c;
+  --thread: #4b626a;
+  --pin: #c8372d;
+  --button: #21353c;
+  --button-ink: #f3f8f9;
+  --ink: #22282a;
+  --thread-length: 26px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --wall: #1d2b30;
+    --wall-ink: #d3e0e4;
+    --thread: #8ba2aa;
+    --button: #d3e0e4;
+    --button-ink: #1d2b30;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body {
+  overflow: hidden;
+  background: var(--wall);
+  color: var(--wall-ink);
+  font: 16px/1.45 "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif;
+}
+button { font: inherit; cursor: pointer; }
+:focus-visible { outline: 3px solid #1769d2; outline-offset: 2px; }
+
+#wall { position: fixed; inset: 0; overflow: hidden; }
+#empty {
+  position: absolute; inset: 0; margin: auto; padding: 24px;
+  width: min(100%, 26rem); height: fit-content;
+  text-align: center; pointer-events: none;
+}
+#empty strong { display: block; font-size: 1.5rem; }
+#empty p { margin: 6px 0 0; }
+
+#add, #toast {
+  position: fixed; bottom: max(20px, env(safe-area-inset-bottom)); z-index: 100000;
+  background: var(--button); color: var(--button-ink);
+  border: 0; border-radius: 6px; min-height: 44px;
+}
+#add { right: 20px; padding: 0 18px; font-weight: 600; }
+#toast { left: 20px; max-width: calc(100vw - 170px); padding: 8px 14px; display: flex; gap: 14px; align-items: center; }
+#toast button { background: none; border: 0; color: inherit; font-weight: 700; text-decoration: underline; min-height: 28px; }
+
+/* The element's top centre is the point it swings from. */
+.note {
+  position: absolute; left: -105px; top: 0; width: 210px;
+  padding-top: var(--thread-length);
+  transform-origin: 50% 0;
+  touch-action: none; user-select: none; -webkit-user-select: none;
+  cursor: grab;
+}
+.note.dragging { cursor: grabbing; }
+.note::before {
+  content: ""; position: absolute; left: calc(50% - 1px); top: 0;
+  width: 2px; height: calc(var(--thread-length) + 6px); background: var(--thread);
+}
+.note::after {
+  content: ""; position: absolute; left: calc(50% - 6px); top: -6px;
+  width: 12px; height: 12px; border-radius: 50%; background: var(--pin);
+}
+.note.child::after { width: 8px; height: 8px; left: calc(50% - 4px); top: -4px; background: var(--thread); }
+.paper {
+  background: var(--paper); color: var(--ink);
+  border-radius: 3px; box-shadow: 0 5px 12px rgb(10 25 30 / .24);
+}
+.note.target .paper { outline: 3px dashed var(--wall-ink); outline-offset: 3px; }
+.tools { display: flex; justify-content: space-between; height: 32px; }
+.tools button {
+  width: 36px; height: 32px; padding: 0; border: 0; background: none; color: var(--ink);
+  display: grid; place-items: center; opacity: 0;
+}
+.note:hover .tools button, .note:focus-within .tools button { opacity: .75; }
+.note .tools button:hover, .note .tools button:focus-visible { opacity: 1; }
+@media (hover: none) { .tools button { opacity: .75; } }
+.tools svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+textarea {
+  display: block; width: 100%; min-height: 112px; max-height: 45vh;
+  padding: 2px 16px 18px; border: 0; resize: none; background: none;
+  color: inherit; font: inherit; outline: none;
+  pointer-events: none; /* a click on the note starts editing, a drag moves it */
+}
+textarea:focus-visible { outline: none; } /* the whole note is outlined instead */
+textarea::placeholder { color: inherit; opacity: .65; }
+.note.editing textarea { pointer-events: auto; cursor: text; touch-action: pan-y; user-select: text; -webkit-user-select: text; }
+.note.editing .paper { box-shadow: 0 0 0 3px var(--wall-ink), 0 5px 12px rgb(10 25 30 / .24); }
+</style>
+</head>
+<body>
+<main id="wall" aria-label="Notes">
+  <div id="empty"><strong>Nothing hanging here yet</strong><p>Double-click anywhere to hang a note. Drop a note on the bottom edge of another and it clings there.</p></div>
+</main>
+<button id="add" type="button">New note</button>
+<div id="toast" role="status" hidden><span></span><button type="button">Undo</button></div>
+
+<script>
+"use strict";
+const KEY = "clingnote.v1";
+const COLORS = ["#ffd95a", "#ff9f8a", "#9bdcb4", "#9fcdf5", "#f6f4ee"];
+const GRAVITY = 4000;      // px/s²
+const STEP = 1 / 120;      // s, fixed physics step
+const DRAG = 0.985;        // velocity kept per step
+const MAX_ANGLE = 1.35;    // rad
+const CLING_DISTANCE = 48; // px
+const DRAG_THRESHOLD = 5;  // px
+
+const wall = document.getElementById("wall");
+const empty = document.getElementById("empty");
+const toast = document.getElementById("toast");
+const [toastText, undoButton] = toast.children;
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+// Saved: id, text, color, x, y (pin position), parent (id or null).
+// Everything else on a note is runtime state.
+let notes = new Map();
+let drag = null;
+let topZ = 1;
+
+/* ---------- storage ---------- */
+
+function save() {
+  const data = [...notes.values()].map(({ id, text, color, x, y, parent }) => ({ id, text, color, x, y, parent }));
+  try {
+    localStorage.setItem(KEY, JSON.stringify(data));
+  } catch {
+    showToast("Your browser is not letting ClingNote save. Notes will be lost when you close this page.");
+  }
+}
+
+function load() {
+  let data = [];
+  try { data = JSON.parse(localStorage.getItem(KEY)) || []; } catch { /* start empty */ }
+  if (!Array.isArray(data)) data = [];
+  for (const note of notes.values()) note.el.remove();
+  notes = new Map();
+  for (const d of data) {
+    if (!d || typeof d.id !== "string" || !Number.isFinite(d.x) || !Number.isFinite(d.y)) continue;
+    mount({
+      id: d.id, text: String(d.text ?? ""), x: d.x, y: d.y, parent: d.parent ?? null,
+      color: COLORS.includes(d.color) ? d.color : COLORS[0],
+    });
+  }
+  // Drop links to missing notes, and break any loop.
+  for (const note of notes.values()) {
+    if (!notes.has(note.parent) || isAbove(note, notes.get(note.parent))) note.parent = null;
+  }
+  refresh();
+}
+
+/* ---------- the tree of clinging notes ---------- */
+
+const childOf = note => [...notes.values()].find(n => n.parent === note.id);
+
+/** True if `a` is `b`, or `b` hangs somewhere below `a`. */
+function isAbove(a, b) {
+  const seen = new Set();
+  for (let n = b; n && !seen.has(n); n = notes.get(n.parent)) {
+    if (n === a) return true;
+    seen.add(n);
+  }
+  return false;
+}
+
+function pivotOf(note) {
+  const parent = notes.get(note.parent);
+  if (parent) return bottomOf(parent);
+  // Keep pins reachable in a smaller window without changing the saved place.
+  return {
+    x: Math.min(Math.max(note.x, 40), Math.max(40, innerWidth - 40)),
+    y: Math.min(Math.max(note.y, 10), Math.max(10, innerHeight - 90)),
+  };
+}
+
+const bottomOf = note => ({
+  x: note.pivot.x + Math.sin(note.angle) * note.height,
+  y: note.pivot.y + Math.cos(note.angle) * note.height,
+});
+
+/* ---------- physics: a weight on a rod, whose top end is the pin ---------- */
+
+let frame = 0, lastTime = 0, spare = 0;
+
+function wake() {
+  if (!frame) { lastTime = 0; frame = requestAnimationFrame(tick); }
+}
+
+function setAngle(note, angle) {
+  note.angle = angle;
+  note.bob = { x: note.pivot.x + Math.sin(angle) * note.rod, y: note.pivot.y + Math.cos(angle) * note.rod };
+}
+
+function swing(note, target, calm) {
+  if (reducedMotion.matches) {
+    note.pivot = target;
+    setAngle(note, 0);
+    note.previous = { ...note.bob };
+    return false;
+  }
+  const { bob, previous } = note;
+  const vx = (bob.x - previous.x) * DRAG, vy = (bob.y - previous.y) * DRAG;
+  const pinMoved = Math.hypot(target.x - note.pivot.x, target.y - note.pivot.y);
+  const before = note.angle;
+  note.previous = { ...bob };
+  note.pivot = target;
+  let angle = Math.atan2(bob.x + vx - target.x, bob.y + vy + GRAVITY * STEP * STEP - target.y);
+  if (calm) angle *= 0.9; // hold still while someone is typing
+  setAngle(note, Math.max(-MAX_ANGLE, Math.min(MAX_ANGLE, angle)));
+  return pinMoved > 0.01 || Math.abs(note.angle - before) > 0.00003 || Math.abs(note.angle) > 0.002;
+}
+
+function tick(now) {
+  spare += lastTime ? Math.min((now - lastTime) / 1000, 0.05) : STEP;
+  lastTime = now;
+  const steps = Math.floor(spare / STEP);
+  spare -= steps * STEP;
+
+  const editing = [...notes.values()].find(n => n.editing);
+  const order = [];
+  const visit = note => { order.push(note); const c = childOf(note); if (c) visit(c); };
+  for (const note of notes.values()) if (!notes.has(note.parent)) visit(note);
+
+  const starts = new Map(order.map(n => [n, n.pivot]));
+  let moving = steps === 0;
+  for (let i = 1; i <= steps; i++) {
+    for (const note of order) {
+      let target = pivotOf(note);
+      if (!note.parent) { // spread pointer movement over the steps in this frame
+        const from = starts.get(note);
+        target = { x: from.x + (target.x - from.x) * i / steps, y: from.y + (target.y - from.y) * i / steps };
+      }
+      if (swing(note, target, editing && isAbove(note, editing))) moving = true;
+    }
+  }
+  order.forEach(draw);
+  frame = moving || drag?.active ? requestAnimationFrame(tick) : 0;
+}
+
+function draw(note) {
+  note.el.style.transform = `translate(${note.pivot.x}px, ${note.pivot.y}px) rotate(${-note.angle}rad)`;
+}
+
+/* ---------- notes ---------- */
+
+function mount(data) {
+  const el = document.createElement("div");
+  el.className = "note";
+  el.dataset.id = data.id;
+  el.setAttribute("role", "group");
+  el.setAttribute("aria-label", "Note");
+  el.innerHTML = `<div class="paper"><div class="tools">
+    <button type="button" data-do="color" aria-label="Change color" title="Change color"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11" /><path d="M8 3a5 5 0 0 1 0 10z" fill="currentColor" stroke="none"/></svg></button>
+    <button type="button" data-do="remove" aria-label="Delete note" title="Delete note"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+    </div><textarea aria-label="Note text. Escape to finish, Alt and arrow keys to move." placeholder="Write something" spellcheck="false"></textarea></div>`;
+  const note = { ...data, el, area: el.querySelector("textarea"), editing: false, angle: 0, height: 170, rod: 120 };
+  note.area.value = note.text;
+  el.style.setProperty("--paper", note.color);
+  notes.set(note.id, note);
+  wall.append(el);
+  measure(note);
+  note.pivot = { x: note.x, y: note.y };
+  setAngle(note, 0);
+  note.previous = { ...note.bob };
+
+  note.area.addEventListener("focus", () => { note.editing = true; el.classList.add("editing"); raise(note); wake(); });
+  note.area.addEventListener("blur", () => { note.editing = false; el.classList.remove("editing"); wake(); });
+  note.area.addEventListener("input", () => { note.text = note.area.value; measure(note); save(); wake(); });
+  note.area.addEventListener("keydown", e => {
+    if (e.key === "Escape") note.area.blur();
+    const step = { ArrowLeft: [-24, 0], ArrowRight: [24, 0], ArrowUp: [0, -24], ArrowDown: [0, 24] }[e.key];
+    if (e.altKey && step) {
+      e.preventDefault();
+      detach(note);
+      note.x += step[0]; note.y += step[1];
+      Object.assign(note, pivotOf(note));
+      refresh(); save();
+    }
+  });
+  el.querySelector('[data-do="color"]').addEventListener("click", () => {
+    note.color = COLORS[(COLORS.indexOf(note.color) + 1) % COLORS.length];
+    el.style.setProperty("--paper", note.color);
+    save();
+  });
+  el.querySelector('[data-do="remove"]').addEventListener("click", () => remove(note));
+  return note;
+}
+
+function measure(note) {
+  note.area.style.height = "auto";
+  note.area.style.height = note.area.scrollHeight + "px";
+  note.height = note.el.offsetHeight;
+  note.rod = Math.max(110, note.height * 0.65);
+}
+
+function raise(note) {
+  for (let n = note; n; n = childOf(n)) n.el.style.zIndex = ++topZ;
+}
+
+function refresh() {
+  empty.hidden = notes.size > 0;
+  for (const note of notes.values()) note.el.classList.toggle("child", !!note.parent);
+  wake();
+}
+
+function detach(note) {
+  if (!note.parent) return;
+  note.x = note.pivot.x; note.y = note.pivot.y;
+  note.parent = null;
+}
+
+function create(x, y) {
+  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const note = mount({ id, text: "", color: COLORS[notes.size % COLORS.length], x, y, parent: null });
+  Object.assign(note, pivotOf(note));
+  note.pivot = { x: note.x, y: note.y };
+  setAngle(note, 0.5);
+  note.previous = { ...note.bob };
+  refresh(); save();
+  note.area.focus({ preventScroll: true });
+}
+
+function remove(note) {
+  const child = childOf(note);
+  const parent = notes.get(note.parent);
+  if (child) { // whatever hung below moves up to take its place
+    child.parent = parent ? parent.id : null;
+    child.x = note.x; child.y = note.y;
+  }
+  notes.delete(note.id);
+  note.el.remove();
+  refresh(); save();
+  showToast("Note deleted", () => {
+    const back = mount({ id: note.id, text: note.text, color: note.color, x: note.x, y: note.y, parent: null });
+    if (parent && notes.get(parent.id) && (!childOf(parent) || childOf(parent) === child)) back.parent = parent.id;
+    if (child && notes.get(child.id) === child && child.parent === (parent ? parent.id : null)) child.parent = back.id;
+    back.pivot = pivotOf(back);
+    setAngle(back, 0);
+    back.previous = { ...back.bob };
+    refresh(); save();
+  });
+}
+
+let toastTimer;
+function showToast(text, undo) {
+  clearTimeout(toastTimer);
+  toastText.textContent = text;
+  undoButton.hidden = !undo;
+  undoButton.onclick = () => { toast.hidden = true; undo(); };
+  toast.hidden = false;
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 8000);
+}
+
+/* ---------- pointer ---------- */
+
+function clingTarget(note) {
+  let best = null, bestDistance = CLING_DISTANCE;
+  for (const other of notes.values()) {
+    if (isAbove(note, other) || childOf(other)) continue;
+    const b = bottomOf(other);
+    const distance = Math.hypot(b.x - note.x, b.y - note.y);
+    if (distance < bestDistance) { best = other; bestDistance = distance; }
+  }
+  return best;
+}
+
+function markTarget(target) {
+  for (const n of notes.values()) n.el.classList.toggle("target", n === target);
+}
+
+wall.addEventListener("pointerdown", e => {
+  if (e.button !== 0 || drag) return;
+  const el = e.target.closest(".note");
+  if (!el || e.target.closest("button")) return;
+  const note = notes.get(el.dataset.id);
+  if (note.editing && e.target === note.area) return; // selecting text
+  e.preventDefault(); // keep focus where it is until we know: click or drag
+  drag = { note, id: e.pointerId, startX: e.clientX, startY: e.clientY, active: false };
+  wall.setPointerCapture(e.pointerId);
+});
+
+wall.addEventListener("pointermove", e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  const { note } = drag;
+  if (!drag.active) {
+    if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < DRAG_THRESHOLD) return;
+    drag.active = true;
+    drag.dx = note.pivot.x - drag.startX;
+    drag.dy = note.pivot.y - drag.startY;
+    detach(note);
+    note.el.classList.add("dragging");
+    raise(note);
+    refresh();
+  }
+  note.x = e.clientX + drag.dx;
+  note.y = e.clientY + drag.dy;
+  Object.assign(note, pivotOf(note));
+  markTarget(clingTarget(note));
+  wake();
+});
+
+function endDrag(e) {
+  if (!drag || e.pointerId !== drag.id) return;
+  const { note, active } = drag;
+  drag = null;
+  markTarget(null);
+  note.el.classList.remove("dragging");
+  if (active) {
+    const target = clingTarget(note);
+    if (target) note.parent = target.id;
+    refresh(); save();
+  } else if (e.type === "pointerup") {
+    note.area.focus({ preventScroll: true });
+  }
+}
+wall.addEventListener("pointerup", endDrag);
+wall.addEventListener("pointercancel", endDrag);
+
+wall.addEventListener("pointerdown", e => {
+  if (e.target === wall) document.activeElement?.blur();
+});
+wall.addEventListener("dblclick", e => {
+  if (e.target === wall) create(e.clientX, e.clientY);
+});
+document.getElementById("add").addEventListener("click", () => {
+  const n = notes.size % 6;
+  create(innerWidth / 2 + (n - 2.5) * Math.min(230, (innerWidth - 220) / 6), 60 + (n % 2) * 40);
+});
+
+addEventListener("resize", () => { notes.forEach(measure); wake(); });
+// Another tab changed the notes: follow along unless we are in the middle of something.
+addEventListener("storage", e => {
+  if (e.key === KEY && !drag && ![...notes.values()].some(n => n.editing)) load();
+});
+
+load();
+</script>
+</body>
+</html>
